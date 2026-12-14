@@ -85,9 +85,25 @@ inline void wr_u32(uint8_t *p, uint32_t v)
 inline uint32_t ip_to_u32(const char *ip)
 {
 	unsigned a = 0, b = 0, c = 0, d = 0;
-	if (std::sscanf(ip, "%u.%u.%u.%u", &a, &b, &c, &d) != 4)
+	char tail = 0;
+	if (std::sscanf(ip, "%3u.%3u.%3u.%3u%c", &a, &b, &c, &d, &tail) != 4)
+		return 0;
+	if (a > 255 || b > 255 || c > 255 || d > 255)
 		return 0;
 	return a | (b << 8) | (c << 16) | (d << 24);
+}
+
+inline bool relay_port_allowed(uint16_t port)
+{
+	return port == 987 || port == 9295 || port == 9296 || port == 9297 || port == 9302;
+}
+
+inline bool relay_target_allowed(uint32_t ip, uint16_t port)
+{
+	const unsigned a = ip & 255u;
+	if (a == 0 || a == 127)
+		return false;
+	return relay_port_allowed(port);
 }
 
 inline void u32_to_ip(uint32_t n, char *out, size_t cap)

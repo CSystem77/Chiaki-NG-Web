@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { app, BrowserWindow, Menu, dialog, shell } from "electron";
+import { app, BrowserWindow, Menu, dialog, session, shell } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -58,6 +58,60 @@ async function showFatal(title, message) {
 		console.error(title, message);
 }
 
+function appOrigin() {
+	if (!serverHandle) return "";
+	try { return new URL(serverHandle.url).origin; } catch { return ""; }
+}
+
+function isAppUrl(target) {
+	const origin = appOrigin();
+	if (!origin) return false;
+	try { return new URL(target).origin === origin; } catch { return false; }
+}
+
+function openExternalSafe(target) {
+	let parsed;
+	try { parsed = new URL(target); } catch { return; }
+	if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return;
+	shell.openExternal(parsed.href).catch(() => {});
+}
+
+const ALLOWED_PERMISSIONS = new Set([
+	"fullscreen",
+	"pointerLock",
+	"keyboardLock",
+	"clipboard-sanitized-write",
+	"clipboard-read",
+	"media",
+	"display-capture",
+	"notifications",
+	"wake-lock"
+]);
+
+function installSessionGuards() {
+	const ses = session.defaultSession;
+	ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+		const origin = details?.requestingUrl || wc?.getURL() || "";
+		callback(ALLOWED_PERMISSIONS.has(permission) && isAppUrl(origin));
+	});
+	ses.setPermissionCheckHandler((wc, permission, requestingOrigin) => {
+		return ALLOWED_PERMISSIONS.has(permission) && isAppUrl(requestingOrigin || wc?.getURL() || "");
+	});
+}
+
+app.on("web-contents-created", (_e, contents) => {
+	contents.on("will-attach-webview", (event) => event.preventDefault());
+	contents.on("will-navigate", (event, target) => {
+		if (isAppUrl(target)) return;
+		event.preventDefault();
+		openExternalSafe(target);
+	});
+	contents.on("will-redirect", (event, target) => {
+		if (isAppUrl(target)) return;
+		event.preventDefault();
+	});
+});
+
 async function createWindow(url) {
 	mainWindow = new BrowserWindow({
 		width: 1280,
@@ -75,9 +129,21 @@ async function createWindow(url) {
 		}
 	});
 	mainWindow.webContents.setWindowOpenHandler(({ url: target }) => {
-		if (target.startsWith("http://127.0.0.1") || target.startsWith("https://127.0.0.1"))
-			return { action: "allow" };
-		shell.openExternal(target);
+		if (isAppUrl(target)) {
+			return {
+				action: "allow",
+				overrideBrowserWindowOptions: {
+					autoHideMenuBar: true,
+					webPreferences: {
+						contextIsolation: true,
+						nodeIntegration: false,
+						sandbox: true,
+						spellcheck: false
+					}
+				}
+			};
+		}
+		openExternalSafe(target);
 		return { action: "deny" };
 	});
 	mainWindow.on("closed", () => { mainWindow = null; });
@@ -141,6 +207,7 @@ async function start() {
 	} else {
 		serverHandle = await boot();
 	}
+	installSessionGuards();
 	await createWindow(serverHandle.url);
 }
 

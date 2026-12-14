@@ -166,6 +166,10 @@ void PosixBridge::op_connect(const NetHdr &h)
 	}
 	const uint16_t port = (uint16_t)h.b;
 	const uint32_t ip = (uint32_t)h.c;
+	if (!relay_target_allowed(ip, port)) {
+		reply(h, -1, 13);
+		return;
+	}
 	r->remote_port = port;
 	r->remote_addr = ip;
 	if (r->type == SOCK_DGRAM_T) {
@@ -234,11 +238,13 @@ void PosixBridge::op_send(const NetHdr &h, const uint8_t *payload)
 	if (r->type == SOCK_DGRAM_T && r->s != INVALID_SOCK) {
 		uint16_t port = h.b ? (uint16_t)h.b : r->remote_port;
 		uint32_t ip = h.c ? (uint32_t)h.c : r->remote_addr;
-		sockaddr_in a{};
-		a.sin_family = AF_INET;
-		a.sin_port = htons(port);
-		a.sin_addr = u32_to_in_addr(ip);
-		sendto(r->s, (const char *)payload, (int)h.len, 0, (sockaddr *)&a, sizeof(a));
+		if (relay_target_allowed(ip, port)) {
+			sockaddr_in a{};
+			a.sin_family = AF_INET;
+			a.sin_port = htons(port);
+			a.sin_addr = u32_to_in_addr(ip);
+			sendto(r->s, (const char *)payload, (int)h.len, 0, (sockaddr *)&a, sizeof(a));
+		}
 	} else if (r->s != INVALID_SOCK) {
 		send(r->s, (const char *)payload, (int)h.len, 0);
 	}

@@ -166,8 +166,12 @@ bool ws_parse(const uint8_t *b, size_t n, WsMsg &out)
 			len = (len << 8) | b[2 + i];
 		off = 10;
 	}
-	if (len > 8ull * 1024ull * 1024ull)
-		return false;
+	if (len > 8ull * 1024ull * 1024ull) {
+		out.opcode = 0x8;
+		out.payload.clear();
+		out.used = n;
+		return true;
+	}
 	uint8_t mk[4] = { 0, 0, 0, 0 };
 	if (masked) {
 		if (n < off + 4)
@@ -194,7 +198,59 @@ static std::string ws_accept_key(const std::string &key)
 	return b64enc(md, 20);
 }
 
-bool ws_server_handshake(sock_t fd, std::string &err)
+static std::string header_value(const std::string &acc, const std::string &low, const char *name)
+{
+	std::string needle = std::string("\r\n") + name + ":";
+	auto pos = low.find(needle);
+	if (pos == std::string::npos)
+		return {};
+	auto start = pos + needle.size();
+	while (start < acc.size() && (acc[start] == ' ' || acc[start] == '\t'))
+		start++;
+	auto end = acc.find("\r\n", start);
+	if (end == std::string::npos)
+		end = acc.size();
+	std::string v = acc.substr(start, end - start);
+	while (!v.empty() && (unsigned char)v.back() <= 32)
+		v.pop_back();
+	return v;
+}
+
+static std::string origin_host(const std::string &origin)
+{
+	auto p = origin.find("://");
+	std::string rest = p == std::string::npos ? origin : origin.substr(p + 3);
+	auto slash = rest.find('/');
+	if (slash != std::string::npos)
+		rest = rest.substr(0, slash);
+	if (!rest.empty() && rest[0] == '[') {
+		auto close = rest.find(']');
+		return close == std::string::npos ? rest : rest.substr(0, close + 1);
+	}
+	auto colon = rest.find(':');
+	if (colon != std::string::npos)
+		rest = rest.substr(0, colon);
+	for (char &c : rest)
+		c = (char)std::tolower((unsigned char)c);
+	return rest;
+}
+
+static bool origin_allowed(const std::string &origin, const std::string &allowed_host)
+{
+	if (origin.empty())
+		return true;
+	const std::string h = origin_host(origin);
+	if (h == "127.0.0.1" || h == "localhost" || h == "[::1]")
+		return true;
+	if (allowed_host.empty())
+		return false;
+	std::string a = allowed_host;
+	for (char &c : a)
+		c = (char)std::tolower((unsigned char)c);
+	return h == a;
+}
+
+bool ws_server_handshake(sock_t fd, std::string &err, const std::string &allowed_host)
 {
 	std::string acc;
 	uint8_t tmp[1024];
@@ -220,6 +276,12 @@ bool ws_server_handshake(sock_t fd, std::string &err)
 	auto line0 = acc.substr(0, acc.find("\r\n"));
 	if (line0.find("/posix-net") == std::string::npos) {
 		err = "expected path /posix-net";
+		return false;
+	}
+	if (!origin_allowed(header_value(acc, low, "origin"), allowed_host)) {
+		const char *deny = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n";
+		send(fd, deny, (int)std::strlen(deny), 0);
+		err = "origin not allowed";
 		return false;
 	}
 	std::string key;

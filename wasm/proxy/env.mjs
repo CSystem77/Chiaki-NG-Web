@@ -72,6 +72,7 @@ export function loadEnv() {
 		discoveryEnabled: bool(process.env.CHIAKI_DISCOVERY_ENABLED, true),
 		shareKeywordPause: bool(process.env.CHIAKI_SHARE_KEYWORD_PAUSE, false),
 		relayAllowWan: bool(process.env.CHIAKI_RELAY_ALLOW_WAN, true),
+		relayAllowPrivate: bool(process.env.CHIAKI_RELAY_ALLOW_PRIVATE, true),
 		publicOrigin: (process.env.CHIAKI_PUBLIC_ORIGIN || "").trim(),
 		trustProxy: (() => {
 			const v = String(process.env.CHIAKI_TRUST_PROXY || "").trim().toLowerCase();

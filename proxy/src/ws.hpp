@@ -42,4 +42,4 @@ struct WsMsg {
 };
 
 bool ws_parse(const uint8_t *b, size_t n, WsMsg &out);
-bool ws_server_handshake(sock_t fd, std::string &err);
+bool ws_server_handshake(sock_t fd, std::string &err, const std::string &allowed_host = std::string());

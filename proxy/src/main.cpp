@@ -296,7 +296,9 @@ static bool run_agent_loop(CloudWs &ws)
 			} else if (ah.type == A_PORTCHECK) {
 				std::string host((const char *)pay, ah.len);
 				uint16_t port = ah.extra ? (uint16_t)ah.extra : 9295;
-				int st = tcp_probe(host.c_str(), port, 2800);
+				int st = relay_target_allowed(ip_to_u32(host.c_str()), port)
+					? tcp_probe(host.c_str(), port, 2800)
+					: 0;
 				logf("TCP probe %s:%u → %s\n", host.c_str(), port,
 					st == 1 ? "open" : st == 2 ? "closed" : "filtered");
 				send_agent(ws, A_PORTCHECK_RES, ah.sid, (uint32_t)st, nullptr, 0);
@@ -320,10 +322,12 @@ static bool run_agent_loop(CloudWs &ws)
 	return hello_ok;
 }
 
+static std::string g_cloud_host;
+
 static void serve_local_client(sock_t fd)
 {
 	std::string err;
-	if (!ws_server_handshake(fd, err)) {
+	if (!ws_server_handshake(fd, err, g_cloud_host)) {
 		logf("Local client rejected: %s\n", err.c_str());
 		sock_close(fd);
 		return;
@@ -444,7 +448,7 @@ static std::string trim_copy(std::string s)
 	return s;
 }
 
-static std::string prompt_line(const char *label, bool hide)
+static bool prompt_line(const char *label, bool hide, std::string &out)
 {
 	std::fputs(label, stdout);
 	std::fflush(stdout);
@@ -462,10 +466,11 @@ static std::string prompt_line(const char *label, bool hide)
 		std::fflush(stdout);
 	}
 	if (!ok)
-		return {};
+		return false;
 	if (!line.empty() && line.back() == '\r')
 		line.pop_back();
-	return hide ? line : trim_copy(line);
+	out = hide ? line : trim_copy(line);
+	return true;
 #else
 	termios oldt{};
 	bool restored = false;
@@ -483,10 +488,11 @@ static std::string prompt_line(const char *label, bool hide)
 		std::fflush(stdout);
 	}
 	if (!ok)
-		return {};
+		return false;
 	if (!line.empty() && line.back() == '\r')
 		line.pop_back();
-	return hide ? line : trim_copy(line);
+	out = hide ? line : trim_copy(line);
+	return true;
 #endif
 }
 
@@ -494,15 +500,13 @@ static bool prompt_account(std::string &email, std::string &pass)
 {
 	while (g_run) {
 		logf("Chiaki account (same as on the website)\n");
-		email = prompt_line("Email: ", false);
-		if (!g_run)
+		if (!prompt_line("Email: ", false, email) || !g_run)
 			return false;
 		if (email.empty()) {
 			logf("Email is required.\n");
 			continue;
 		}
-		pass = prompt_line("Password: ", true);
-		if (!g_run)
+		if (!prompt_line("Password: ", true, pass) || !g_run)
 			return false;
 		if (pass.empty()) {
 			logf("Password is required.\n");
@@ -553,6 +557,7 @@ int main()
 		insecure = false;
 	}
 	std::string ca = env_str("CHIAKI_CLOUD_CA", "");
+	g_cloud_host = parse_cloud_url(url_s).host;
 	std::string email, pass;
 	if (!prompt_account(email, pass)) {
 		net_shutdown();

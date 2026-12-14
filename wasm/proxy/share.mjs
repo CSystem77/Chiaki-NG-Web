@@ -23,8 +23,15 @@ function encodeWsText(text) {
 }
 
 const GUEST_TO_HOST = new Set(["offer", "answer", "ice", "pad", "pli", "bye"]);
+const MAX_GUESTS_PER_ROOM = 16;
+const MAX_MESSAGE_BYTES = 64 * 1024;
 
-export function createShareHub({ store, decodeWsFrame, wsAccept, readCookie }) {
+function reject(socket, status) {
+	try { socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`); } catch {}
+	try { socket.destroy(); } catch {}
+}
+
+export function createShareHub({ store, cfg, decodeWsFrame, encodeWsPong, wsAccept, readCookie }) {
 	const rooms = new Map();
 
 	function send(socket, obj) {
@@ -71,13 +78,15 @@ export function createShareHub({ store, decodeWsFrame, wsAccept, readCookie }) {
 	function onMessage(socket, raw) {
 		const meta = socket._share;
 		if (!meta) return;
+		if (raw.length > MAX_MESSAGE_BYTES) return;
 		let msg;
 		try { msg = JSON.parse(String(raw)); }
 		catch { return; }
+		if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
 		const room = rooms.get(meta.token);
 		if (!room) return;
 		if (meta.role === "host") {
-			if (msg.to && room.guests.has(msg.to)) {
+			if (typeof msg.to === "string" && room.guests.has(msg.to)) {
 				send(room.guests.get(msg.to), { ...msg, to: undefined, from: "host" });
 				return;
 			}
@@ -91,29 +100,39 @@ export function createShareHub({ store, decodeWsFrame, wsAccept, readCookie }) {
 	}
 
 	function attach(req, socket) {
-		const url = new URL(req.url || "/", "http://127.0.0.1");
+		let url;
+		try { url = new URL(req.url || "/", "http://127.0.0.1"); }
+		catch { reject(socket, "400 Bad Request"); return; }
 		const guestToken = (url.searchParams.get("token") || "").trim();
 		let role = "host";
 		let share = null;
 		if (guestToken) {
+			if (!/^[0-9a-f]{32}$/i.test(guestToken)) {
+				reject(socket, "404 Not Found");
+				return;
+			}
 			share = store.getShareByToken(guestToken);
 			if (!share || !share.active) {
-				socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
-				socket.destroy();
+				reject(socket, "404 Not Found");
+				return;
+			}
+			const existing = rooms.get(share.token);
+			if (existing && existing.guests.size >= MAX_GUESTS_PER_ROOM) {
+				reject(socket, "429 Too Many Requests");
 				return;
 			}
 			role = "guest";
 		} else {
-			const user = store.userBySession(readCookie(req, "chiaki_sid")) || store.ensureLocalUser();
+			const user = cfg && cfg.authEnabled
+				? store.userBySession(readCookie(req, "chiaki_sid"))
+				: store.ensureLocalUser();
 			if (!user) {
-				socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
-				socket.destroy();
+				reject(socket, "401 Unauthorized");
 				return;
 			}
 			share = store.getShareByUser(user.id);
 			if (!share || !share.active) {
-				socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
-				socket.destroy();
+				reject(socket, "404 Not Found");
 				return;
 			}
 		}
@@ -165,8 +184,7 @@ export function createShareHub({ store, decodeWsFrame, wsAccept, readCookie }) {
 					return;
 				}
 				if (frame.opcode === 0x9) {
-					const pong = Buffer.from(frame.payload);
-					socket.write(Buffer.concat([Buffer.from([0x8a, pong.length]), pong]));
+					socket.write(encodeWsPong(frame.payload));
 					continue;
 				}
 				if (frame.opcode === 0x1 || frame.opcode === 0x2)

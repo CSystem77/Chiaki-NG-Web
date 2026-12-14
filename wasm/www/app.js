@@ -289,6 +289,8 @@ let ignoreQuit = false;
 let retryingConnect = false;
 let sessionGate = null;
 let sessionStopping = false;
+const CONNECT_ATTEMPT_MS = 90000;
+const CONNECT_RETRY_WINDOW_MS = 30000;
 let confirmDone = null;
 let registSearchFailed = false;
 
@@ -2474,15 +2476,18 @@ function shareOnStreaming(on) {
 function mergeGuestPad(buttons, l2, r2, lx, ly, rx, ry) {
 	if (!share.active || share.isGuest || share.paused || (!share.vpad && !share.gamepad))
 		return { buttons, l2, r2, lx, ly, rx, ry };
+	const btnMask = Object.values(BTN).reduce((m, b) => m | b, 0);
+	const trig = (v) => clamp(Math.round(Number(v) || 0), 0, 255);
+	const axis = (v) => clamp(Math.round(Number(v) || 0), -32768, 32767);
 	for (const p of share.guestPads.values()) {
 		const src = filterPadByVpadKeys(p, share.vpadKeys);
-		buttons |= Number(src.buttons) || 0;
-		l2 = Math.max(l2, Number(src.l2) || 0);
-		r2 = Math.max(r2, Number(src.r2) || 0);
-		if (src.lx) lx = Number(src.lx);
-		if (src.ly) ly = Number(src.ly);
-		if (src.rx) rx = Number(src.rx);
-		if (src.ry) ry = Number(src.ry);
+		buttons |= (Number(src.buttons) || 0) & btnMask;
+		l2 = Math.max(l2, trig(src.l2));
+		r2 = Math.max(r2, trig(src.r2));
+		if (axis(src.lx)) lx = axis(src.lx);
+		if (axis(src.ly)) ly = axis(src.ly);
+		if (axis(src.rx)) rx = axis(src.rx);
+		if (axis(src.ry)) ry = axis(src.ry);
 	}
 	return { buttons, l2, r2, lx, ly, rx, ry };
 }
@@ -3908,7 +3913,7 @@ function vpadCustomMap() {
 
 function vpadCustomOf(id) {
 	const url = vpadCustomMap()[id];
-	return typeof url === "string" && url.startsWith("data:image/") ? url : "";
+	return typeof url === "string" && /^data:image\/(png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i.test(url) ? url : "";
 }
 
 function vpadSvg(inner, color) {
@@ -3935,7 +3940,7 @@ function vpadThemeGlyph(item) {
 
 function vpadInnerHtml(item) {
 	const custom = vpadCustomOf(item.id);
-	if (custom) return `<img class="vpad-face" alt="" src="${custom}">`;
+	if (custom) return `<img class="vpad-face" alt="" src="${escapeHtml(custom)}">`;
 	if (item.kind === "stick") return "";
 	const glyph = vpadThemeGlyph(item);
 	if (glyph) return glyph;
@@ -5569,9 +5574,11 @@ async function startStream(host) {
 				await sleep(200);
 			}
 		}
-		if (state !== "ready" && host.registKey) {
+		if ((state === "standby" || state === "waking") && host.registKey) {
 			await wakeAndWait(host, seq);
 			if (seq !== connectSeq) return;
+		} else if (state !== "ready" && host.registKey && api.wakeup) {
+			try { api.wakeup(host.addr, host.registKey, host.ps5 ? 1 : 0); } catch {}
 		}
 		if (seq !== connectSeq) return;
 		settingsReturnView = "stream";
@@ -5582,7 +5589,7 @@ async function startStream(host) {
 		setStreamOverlay(t("log.connecting"));
 		retryingConnect = true;
 		const ps5 = host.ps5 ? 1 : Number(settings.console);
-		const deadline = Date.now() + 20000;
+		const deadline = Date.now() + CONNECT_RETRY_WINDOW_MS;
 		let attempt = 0;
 		while (Date.now() < deadline) {
 			if (seq !== connectSeq) return;
@@ -5616,7 +5623,7 @@ async function startStream(host) {
 			streaming = true;
 			const outcome = await Promise.race([
 				outcomeP,
-				sleep(10000).then(() => ({ type: "timeout" }))
+				sleep(CONNECT_ATTEMPT_MS).then(() => ({ type: "timeout" }))
 			]);
 			if (seq !== connectSeq) return;
 			if (outcome.type === "connected") {
@@ -5627,6 +5634,12 @@ async function startStream(host) {
 				return;
 			}
 			streaming = false;
+			if (outcome.type === "timeout") {
+				ignoreQuit = true;
+				if (api.sessionStop) api.sessionStop();
+				await failConnect(seq, t("log.connectFailed"));
+				return;
+			}
 			if (outcome.type === "quit" && !isBusyQuit(outcome.code)) {
 				await failConnect(seq, quitLabel(outcome.code, outcome.detail));
 				return;

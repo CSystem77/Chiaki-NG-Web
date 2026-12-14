@@ -660,11 +660,24 @@ typedef struct {
 	int bitrate;
 } SessionStartArgs;
 
+static pthread_mutex_t g_session_mu = PTHREAD_MUTEX_INITIALIZER;
+static int session_stopping;
+
+static void session_stop_join_locked(void)
+{
+	if(!g_state.session_active)
+		return;
+	chiaki_session_stop(&g_state.session);
+	chiaki_session_join(&g_state.session);
+	chiaki_session_fini(&g_state.session);
+	g_state.session_active = 0;
+}
+
 static void *session_start_thread(void *arg)
 {
 	SessionStartArgs *args = arg;
-	if(g_state.session_active)
-		chiaki_wasm_session_stop();
+	pthread_mutex_lock(&g_session_mu);
+	session_stop_join_locked();
 
 	ChiakiConnectInfo connect_info;
 	memset(&connect_info, 0, sizeof(connect_info));
@@ -676,12 +689,14 @@ static void *session_start_thread(void *arg)
 	{
 		CHIAKI_LOGE(&g_state.log, "regist_key invalide (hex 32 chars ou ASCII <= 16)");
 		free(args);
+		pthread_mutex_unlock(&g_session_mu);
 		return NULL;
 	}
 	if(parse_key16(args->morning, connect_info.morning) != 0)
 	{
 		CHIAKI_LOGE(&g_state.log, "morning invalide (hex 32 chars)");
 		free(args);
+		pthread_mutex_unlock(&g_session_mu);
 		return NULL;
 	}
 
@@ -699,6 +714,7 @@ static void *session_start_thread(void *arg)
 	{
 		CHIAKI_LOGE(&g_state.log, "session_init: %s", chiaki_error_string(err));
 		free(args);
+		pthread_mutex_unlock(&g_session_mu);
 		return NULL;
 	}
 
@@ -715,11 +731,13 @@ static void *session_start_thread(void *arg)
 		CHIAKI_LOGE(&g_state.log, "session_start: %s", chiaki_error_string(err));
 		chiaki_session_fini(&g_state.session);
 		free(args);
+		pthread_mutex_unlock(&g_session_mu);
 		return NULL;
 	}
 	strncpy(g_state.host, args->host, sizeof(g_state.host) - 1);
 	g_state.session_active = 1;
 	free(args);
+	pthread_mutex_unlock(&g_session_mu);
 	return NULL;
 }
 
@@ -748,20 +766,12 @@ int chiaki_wasm_session_start(const char *host, const char *regist_key, const ch
 	return 0;
 }
 
-static int session_stopping;
-
 static void session_stop_join(void)
 {
-	if(!g_state.session_active)
-	{
-		session_stopping = 0;
-		return;
-	}
-	chiaki_session_stop(&g_state.session);
-	chiaki_session_join(&g_state.session);
-	chiaki_session_fini(&g_state.session);
-	g_state.session_active = 0;
+	pthread_mutex_lock(&g_session_mu);
+	session_stop_join_locked();
 	session_stopping = 0;
+	pthread_mutex_unlock(&g_session_mu);
 }
 
 static void *session_stop_thread(void *arg)

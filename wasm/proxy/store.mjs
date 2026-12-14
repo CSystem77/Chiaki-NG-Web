@@ -4,6 +4,9 @@ import { DatabaseSync } from "node:sqlite";
 
 const LOCAL_USER = "__local__";
 const SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const PASSWORD_MIN = 8;
+const PASSWORD_MAX = 1024;
+const DUMMY_HASH = hashPassword(crypto.randomBytes(16).toString("hex"));
 
 function hashPassword(password) {
 	const salt = crypto.randomBytes(16);
@@ -12,6 +15,7 @@ function hashPassword(password) {
 }
 
 function verifyPassword(password, stored) {
+	if (typeof password !== "string" || password.length > PASSWORD_MAX) return false;
 	try {
 		const [saltHex, hashHex] = String(stored || "").split(":");
 		if (!saltHex || !hashHex) return false;
@@ -154,6 +158,7 @@ export function openStore(cfg) {
 	const qSession = db.prepare("SELECT token, user_id, expires_at FROM sessions WHERE token = ?");
 	const qDeleteSession = db.prepare("DELETE FROM sessions WHERE token = ?");
 	const qDeleteSessionsByUser = db.prepare("DELETE FROM sessions WHERE user_id = ?");
+	const qDeleteOtherSessions = db.prepare("DELETE FROM sessions WHERE user_id = ? AND token != ?");
 	const qDeleteUser = db.prepare("DELETE FROM users WHERE id = ?");
 	const qPurgeSessions = db.prepare("DELETE FROM sessions WHERE expires_at < ?");
 	const qClaim = db.prepare("SELECT claim_key, user_id, label, addr, host_id FROM claimed_consoles WHERE claim_key = ?");
@@ -364,7 +369,7 @@ export function openStore(cfg) {
 			};
 		},
 		userBySession(token) {
-			if (!token) return null;
+			if (!token || typeof token !== "string" || !/^[0-9a-f]{64}$/.test(token)) return null;
 			const row = qSession.get(token);
 			if (!row || row.expires_at < now()) {
 				if (row) qDeleteSession.run(token);
@@ -374,10 +379,13 @@ export function openStore(cfg) {
 		},
 		login(email, password) {
 			const addr = normalizeEmail(email);
-			if (!addr) return null;
+			if (!addr || addr.length > 128) return null;
 			const row = qUserByEmail.get(addr);
-			if (!row || row.username === LOCAL_USER) return null;
-			if (!verifyPassword(password, row.password_hash)) return null;
+			if (!row || row.username === LOCAL_USER) {
+				verifyPassword(String(password || ""), DUMMY_HASH);
+				return null;
+			}
+			if (!verifyPassword(String(password || ""), row.password_hash)) return null;
 			return { user: row, session: createSession(row.id) };
 		},
 		register(username, email, password) {
@@ -387,17 +395,18 @@ export function openStore(cfg) {
 				return { error: "invalid_username" };
 			if (!validEmail(addr))
 				return { error: "invalid_email" };
-			if (String(password || "").length < 8)
+			const pass = String(password || "");
+			if (pass.length < PASSWORD_MIN || pass.length > PASSWORD_MAX)
 				return { error: "weak_password" };
 			if (qUserByName.get(name))
 				return { error: "taken" };
 			if (qUserByEmail.get(addr))
 				return { error: "email_taken" };
-			const id = createUser(name, password, addr);
+			const id = createUser(name, pass, addr);
 			const user = qUserById.get(id);
 			return { user, session: createSession(id) };
 		},
-		updateAccount(userId, body) {
+		updateAccount(userId, body, currentToken) {
 			const row = qUserById.get(userId);
 			if (!row || row.username === LOCAL_USER)
 				return { error: "auth_required" };
@@ -412,7 +421,7 @@ export function openStore(cfg) {
 			if (!verifyPassword(currentPassword, row.password_hash))
 				return { error: "invalid_credentials" };
 			const passChanged = newPassword.length > 0;
-			if (passChanged && newPassword.length < 8)
+			if (passChanged && (newPassword.length < PASSWORD_MIN || newPassword.length > PASSWORD_MAX))
 				return { error: "weak_password" };
 			if (username !== row.username) {
 				const other = qUserByName.get(username);
@@ -425,6 +434,8 @@ export function openStore(cfg) {
 				passChanged ? hashPassword(newPassword) : row.password_hash,
 				userId
 			);
+			if (passChanged)
+				qDeleteOtherSessions.run(userId, String(currentToken || ""));
 			return { user: qUserById.get(userId) };
 		},
 		logout(token) {
@@ -434,7 +445,7 @@ export function openStore(cfg) {
 			const row = qUserById.get(userId);
 			if (!row || row.username === LOCAL_USER)
 				return { error: "auth_required" };
-			if (!verifyPassword(password, row.password_hash))
+			if (!verifyPassword(String(password || ""), row.password_hash))
 				return { error: "invalid_credentials" };
 			qDeleteSessionsByUser.run(userId);
 			qDeleteClaimsByUser.run(userId);
@@ -445,7 +456,9 @@ export function openStore(cfg) {
 			return publicShare(qShareByUser.get(userId));
 		},
 		getShareByToken(token) {
-			const row = qShareByToken.get(String(token || "").trim());
+			const t = String(token || "").trim();
+			if (!/^[0-9a-f]{32}$/i.test(t)) return null;
+			const row = qShareByToken.get(t);
 			return row ? { ...publicShare(row), userId: row.user_id } : null;
 		},
 		shareLanguage(userId) {

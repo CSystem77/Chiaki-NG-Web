@@ -79,7 +79,7 @@ CHIAKI_MAX_HOSTS=32
 CHIAKI_WASM_PORT=8090
 ```
 
-Autres variables utiles : `CHIAKI_WASM_ROOT`, `CHIAKI_WASM_WWW`, `CHIAKI_WASM_BIND`, `CHIAKI_WASM_LAN_HTTPS`, `CHIAKI_DISCOVERY_ENABLED`, `CHIAKI_ENV_FILE`.
+Autres variables utiles : `CHIAKI_WASM_ROOT`, `CHIAKI_WASM_WWW`, `CHIAKI_WASM_BIND`, `CHIAKI_WASM_LAN_HTTPS`, `CHIAKI_DISCOVERY_ENABLED`, `CHIAKI_ENV_FILE`, `CHIAKI_RELAY_ALLOW_PRIVATE` (`false` sur un serveur public qui ne doit jamais relayer vers des IP privées).
 
 | | Serveur / SERVEUR | Electron |
 |---|---|---|

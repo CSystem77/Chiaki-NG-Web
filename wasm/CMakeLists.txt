@@ -60,7 +60,7 @@ target_compile_options(chiaki-lib PRIVATE -pthread)
 
 file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/www/" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
 
-add_custom_command(TARGET chiaki-wasm POST_BUILD
+add_custom_target(chiaki-wasm-assets
 	COMMAND "${CMAKE_COMMAND}" -E copy_directory
 		"${CMAKE_CURRENT_SOURCE_DIR}/www"
 		"${CMAKE_CURRENT_BINARY_DIR}"
@@ -72,6 +72,8 @@ add_custom_command(TARGET chiaki-wasm POST_BUILD
 		"${CMAKE_CURRENT_BINARY_DIR}"
 	COMMAND "${CMAKE_COMMAND}" -E copy_directory
 		"${CMAKE_CURRENT_SOURCE_DIR}/proxy/certs"
-		"${CMAKE_CURRENT_BINARY_DIR}/certs")
+		"${CMAKE_CURRENT_BINARY_DIR}/certs"
+	VERBATIM)
+add_dependencies(chiaki-wasm chiaki-wasm-assets)
 
 message(STATUS "Chiaki WASM output directory: ${CMAKE_CURRENT_BINARY_DIR}")

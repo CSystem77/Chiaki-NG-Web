@@ -3,6 +3,7 @@ project(chiaki-proxy LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 add_executable(chiaki-proxy
 	src/main.cpp
@@ -17,6 +18,9 @@ if(WIN32)
 	target_compile_definitions(chiaki-proxy PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
 	if(MSVC)
 		target_compile_options(chiaki-proxy PRIVATE /utf-8 /W3)
+	endif()
+	if(MINGW)
+		target_link_options(chiaki-proxy PRIVATE -static -static-libgcc -static-libstdc++)
 	endif()
 else()
 	if(APPLE AND NOT OPENSSL_ROOT_DIR)

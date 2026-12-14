@@ -123,6 +123,8 @@ const T = {
 };
 const SOCK_STREAM = 1;
 const SOCK_DGRAM = 2;
+const MAX_BRIDGE_SOCKETS = 64;
+const EMFILE = 24;
 
 function readHdr(buf) {
 	return {
@@ -186,6 +188,9 @@ function wsAccept(key) {
 		.digest("base64");
 }
 
+const WS_MAX_FRAME = 8 * 1024 * 1024;
+const WS_CLOSE_FRAME = Object.freeze({ opcode: 0x8, payload: Buffer.alloc(0), rest: Buffer.alloc(0) });
+
 function decodeWsFrame(buffer) {
 	if (buffer.length < 2) return null;
 	const opcode = buffer[0] & 0x0f;
@@ -198,9 +203,12 @@ function decodeWsFrame(buffer) {
 		offset = 4;
 	} else if (len === 127) {
 		if (buffer.length < 10) return null;
-		len = Number(buffer.readBigUInt64BE(2));
+		const big = buffer.readBigUInt64BE(2);
+		if (big > BigInt(WS_MAX_FRAME)) return WS_CLOSE_FRAME;
+		len = Number(big);
 		offset = 10;
 	}
+	if (len > WS_MAX_FRAME) return WS_CLOSE_FRAME;
 	let mask;
 	if (masked) {
 		if (buffer.length < offset + 4) return null;
@@ -214,6 +222,11 @@ function decodeWsFrame(buffer) {
 		for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
 	}
 	return { opcode, payload, rest: buffer.subarray(offset + len) };
+}
+
+function encodeWsPong(payload) {
+	const body = Buffer.from(payload.subarray(0, 125));
+	return Buffer.concat([Buffer.from([0x8a, body.length]), body]);
 }
 
 function encodeWsFrame(payload) {
@@ -298,9 +311,12 @@ class PosixBridge {
 			if (rec.binding) return;
 			console.error("udp", fd, err.message);
 		});
-		try { rec.udp.setRecvBufferSize(4 * 1024 * 1024); } catch {}
-		try { rec.udp.setSendBufferSize(4 * 1024 * 1024); } catch {}
-		try { rec.udp.setBroadcast(true); } catch {}
+		const sock = rec.udp;
+		sock.once("listening", () => {
+			try { sock.setRecvBufferSize(4 * 1024 * 1024); } catch {}
+			try { sock.setSendBufferSize(4 * 1024 * 1024); } catch {}
+			try { sock.setBroadcast(true); } catch {}
+		});
 	}
 
 	replaceUdp(fd, rec) {
@@ -317,6 +333,7 @@ class PosixBridge {
 	ensureUdp(fd) {
 		let rec = this.socks.get(fd);
 		if (rec?.udp) return rec;
+		if (!rec && this.socks.size >= MAX_BRIDGE_SOCKETS) return null;
 		rec = rec || { type: SOCK_DGRAM, remotePort: 0, remoteAddr: "0.0.0.0", boundPort: 0, binding: false };
 		this.replaceUdp(fd, rec);
 		this.socks.set(fd, rec);
@@ -326,11 +343,17 @@ class PosixBridge {
 	opSocket(h) {
 		const type = h.b;
 		if (type === SOCK_DGRAM) {
-			this.ensureUdp(h.fd);
+			if (!this.ensureUdp(h.fd)) {
+				if (h.id) this.reply(h, -1, EMFILE);
+				return;
+			}
 			if (h.id) this.reply(h, 0);
 			return;
 		}
 		if (type === SOCK_STREAM) {
+			if (!this.socks.has(h.fd) && this.socks.size >= MAX_BRIDGE_SOCKETS)
+				return this.reply(h, -1, EMFILE);
+			this.closeRec(this.socks.get(h.fd));
 			this.socks.set(h.fd, { type, remotePort: 0, remoteAddr: "0.0.0.0", boundPort: 0, tcp: null });
 			if (h.id) this.reply(h, 0);
 			return;
@@ -338,16 +361,31 @@ class PosixBridge {
 		return this.reply(h, -1, 93);
 	}
 
+	closeRec(rec) {
+		if (!rec) return;
+		if (rec.udp) {
+			try { rec.udp.removeAllListeners("message"); } catch {}
+			try { rec.udp.close(); } catch {}
+			rec.udp = null;
+		}
+		if (rec.tcp) {
+			try { rec.tcp.destroy(); } catch {}
+			rec.tcp = null;
+		}
+	}
+
 	opClose(h) {
-		const rec = this.socks.get(h.fd);
-		if (rec?.udp) rec.udp.close();
-		if (rec?.tcp) rec.tcp.destroy();
+		this.closeRec(this.socks.get(h.fd));
 		this.socks.delete(h.fd);
 		if (h.id) this.reply(h, 0);
 	}
 
 	opBind(h) {
 		const rec = this.ensureUdp(h.fd);
+		if (!rec) {
+			if (h.id) this.reply(h, -1, EMFILE);
+			return;
+		}
 		if (rec.boundPort) {
 			if (h.id) this.reply(h, 0);
 			return;
@@ -391,6 +429,10 @@ class PosixBridge {
 	opConnect(h) {
 		let rec = this.socks.get(h.fd);
 		if (!rec) rec = this.ensureUdp(h.fd);
+		if (!rec) {
+			if (h.id) this.reply(h, -1, EMFILE);
+			return;
+		}
 		const port = h.b;
 		const ip = intToIp(h.c >>> 0);
 		rec.remotePort = port;
@@ -402,6 +444,11 @@ class PosixBridge {
 		if (rec.udp) {
 			if (h.id) this.reply(h, 0);
 			return;
+		}
+		if (rec.tcp) {
+			try { rec.tcp.removeAllListeners(); rec.tcp.on("error", () => {}); rec.tcp.destroy(); } catch {}
+			rec.tcp = null;
+			rec.connected = false;
 		}
 		const sock = net.connect({ host: ip, port }, () => {
 			rec.connected = true;
@@ -482,10 +529,8 @@ class PosixBridge {
 	}
 
 	closeAll() {
-		for (const rec of this.socks.values()) {
-			try { rec.udp?.close(); } catch {}
-			try { rec.tcp?.destroy(); } catch {}
-		}
+		for (const rec of this.socks.values())
+			this.closeRec(rec);
 		this.socks.clear();
 	}
 }
@@ -508,7 +553,8 @@ function isInside(root, file) {
 	return resolved === base || resolved.startsWith(base + path.sep);
 }
 
-const DENY_EXT = new Set([".mjs", ".pem", ".key", ".sqlite", ".db", ".env"]);
+const DENY_EXT = new Set([".mjs", ".pem", ".key", ".sqlite", ".db", ".env", ".log", ".bak"]);
+const DENY_PATTERN = /\.(sqlite|sqlite3|db)(-wal|-shm|-journal)?$|-(wal|shm|journal)$/;
 const DENY_NAME = new Set(["server.mjs", "env.mjs", "store.mjs", "share.mjs"]);
 
 function isSensitivePath(urlPath) {
@@ -518,7 +564,8 @@ function isSensitivePath(urlPath) {
 		const lower = raw.toLowerCase();
 		const seg = lower.replace(/[.\s]+$/, "");
 		if (lower.startsWith(".") || seg.startsWith(".")) return true;
-		if (seg === "certs") return true;
+		if (seg === "certs" || seg === "db" || seg === "node_modules") return true;
+		if (DENY_PATTERN.test(seg)) return true;
 	}
 	const rawBase = path.basename(urlPath).toLowerCase();
 	const base = rawBase.replace(/[.\s]+$/, "");
@@ -552,11 +599,19 @@ const CSP_POLICY = [
 	"frame-src 'self'",
 	"object-src 'none'",
 	"base-uri 'self'",
-	"form-action 'self'"
+	"form-action 'self'",
+	"frame-ancestors 'self'"
 ].join("; ");
+
+const SECURITY_HEADERS = {
+	"X-Content-Type-Options": "nosniff",
+	"Referrer-Policy": "no-referrer",
+	"X-Frame-Options": "SAMEORIGIN"
+};
 
 function sendFile(req, res, file) {
 	const corp = {
+		...SECURITY_HEADERS,
 		"Cross-Origin-Opener-Policy": "same-origin",
 		"Cross-Origin-Embedder-Policy": "require-corp",
 		"Cross-Origin-Resource-Policy": "same-origin"
@@ -610,22 +665,49 @@ function sendFile(req, res, file) {
 	});
 }
 
+const PSN_LOOKUP_MAX_BYTES = 256 * 1024;
+const PSN_LOOKUP_TIMEOUT_MS = 8000;
+
 function lookupPsnAccountId(username) {
 	const headers = {
 		Accept: "application/json",
 		"User-Agent": "Mozilla/5.0 Chiaki-NG-WASM"
 	};
 	const get = (url, redirects) => new Promise((resolve, reject) => {
-		https.get(url, { headers }, (r) => {
+		let target;
+		try { target = new URL(url); } catch { reject(new Error("invalid lookup url")); return; }
+		if (target.protocol !== "https:") {
+			reject(new Error("insecure redirect refused"));
+			return;
+		}
+		const req = https.get(target, { headers, timeout: PSN_LOOKUP_TIMEOUT_MS }, (r) => {
 			if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location && redirects > 0) {
 				r.resume();
-				resolve(get(new URL(r.headers.location, url).href, redirects - 1));
+				let next;
+				try { next = new URL(r.headers.location, target).href; }
+				catch { reject(new Error("invalid redirect")); return; }
+				resolve(get(next, redirects - 1));
 				return;
 			}
-			let data = "";
-			r.on("data", (c) => { data += c; });
-			r.on("end", () => resolve({ status: r.statusCode || 500, data, type: r.headers["content-type"] || "" }));
-		}).on("error", reject);
+			const chunks = [];
+			let size = 0;
+			r.on("data", (c) => {
+				size += c.length;
+				if (size > PSN_LOOKUP_MAX_BYTES) {
+					req.destroy(new Error("lookup response too large"));
+					return;
+				}
+				chunks.push(c);
+			});
+			r.on("end", () => resolve({
+				status: r.statusCode || 500,
+				data: Buffer.concat(chunks).toString("utf8"),
+				type: r.headers["content-type"] || ""
+			}));
+			r.on("error", reject);
+		});
+		req.on("timeout", () => req.destroy(new Error("lookup timeout")));
+		req.on("error", reject);
 	});
 	return get(`https://psn.flipscreen.games/search.php?username=${encodeURIComponent(username)}`, 5).then(({ status, data, type }) => {
 		const trimmed = String(data || "").trim();
@@ -649,8 +731,9 @@ function readCookie(req, name) {
 		if (!trimmed) continue;
 		const eq = trimmed.indexOf("=");
 		if (eq < 1) continue;
-		if (trimmed.slice(0, eq) === name)
-			return decodeURIComponent(trimmed.slice(eq + 1));
+		if (trimmed.slice(0, eq) !== name) continue;
+		try { return decodeURIComponent(trimmed.slice(eq + 1)); }
+		catch { return ""; }
 	}
 	return "";
 }
@@ -667,7 +750,7 @@ function sessionCookie(token, maxAgeSec, secure) {
 	return parts.join("; ");
 }
 
-const shareHub = createShareHub({ store, decodeWsFrame, wsAccept, readCookie });
+const shareHub = createShareHub({ store, cfg, decodeWsFrame, encodeWsPong, wsAccept, readCookie });
 
 class HomeAgents {
 	constructor() {
@@ -750,8 +833,7 @@ class HomeAgents {
 					return;
 				}
 				if (frame.opcode === 0x9) {
-					const pong = Buffer.from(frame.payload);
-					socket.write(Buffer.concat([Buffer.from([0x8a, pong.length]), pong]));
+					socket.write(encodeWsPong(frame.payload));
 					continue;
 				}
 				if (frame.opcode === 0x2 || frame.opcode === 0x1)
@@ -869,8 +951,7 @@ class HomeAgents {
 					return;
 				}
 				if (frame.opcode === 0x9) {
-					const pong = Buffer.from(frame.payload);
-					socket.write(Buffer.concat([Buffer.from([0x8a, pong.length]), pong]));
+					socket.write(encodeWsPong(frame.payload));
 					continue;
 				}
 				if (frame.opcode === 0xa) continue;
@@ -917,6 +998,7 @@ function json(res, status, body, extraHeaders) {
 		"Content-Type": "application/json; charset=utf-8",
 		"Cache-Control": "no-store",
 		"Cross-Origin-Resource-Policy": "same-origin",
+		...SECURITY_HEADERS,
 		...(extraHeaders || {})
 	};
 	res.writeHead(status, headers);
@@ -948,19 +1030,19 @@ function isPrivateIpv4(ip) {
 const RELAY_PORTS = new Set([987, 9295, 9296, 9297, 9302]);
 
 function isRelayAllowed(ip, port) {
+	if (port != null && !RELAY_PORTS.has(Number(port))) return false;
 	const s = String(ip || "").trim();
-	if (s === "255.255.255.255") return true;
-	if (isPrivateIpv4(s)) return true;
 	const m = s.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
 	if (!m) return false;
-	const a = Number(m[1]);
-	const b = Number(m[2]);
-	if (a >= 224 && a <= 239) return true;
-	if (a === 0 || a === 127) return false;
+	const oct = m.slice(1).map(Number);
+	if (oct.some((n) => n > 255)) return false;
+	const [a, b] = oct;
+	if (s === "255.255.255.255" || isPrivateIpv4(s) || (a >= 224 && a <= 239))
+		return cfg.relayAllowPrivate !== false;
+	if (a === 0 || a === 127 || a >= 240) return false;
 	if (a === 169 && b === 254) return false;
-	if (cfg.relayAllowWan !== true) return false;
-	if (port == null) return true;
-	return RELAY_PORTS.has(Number(port));
+	if (a === 100 && b >= 64 && b <= 127) return false;
+	return cfg.relayAllowWan === true;
 }
 
 function cleanIp(raw) {
@@ -999,6 +1081,12 @@ function clientIpv4(req) {
 
 function isElectronReq(req) {
 	return /\bElectron\b/i.test(String(req.headers["user-agent"] || ""));
+}
+
+function isLocalElectronReq(req) {
+	if (cfg.authEnabled || !isElectronReq(req)) return false;
+	const peer = cleanIp(req.socket?.remoteAddress);
+	return peer === "::1" || /^127\./.test(peer);
 }
 
 function publicMeta(req, user) {
@@ -1121,9 +1209,37 @@ function requireUser(req, res) {
 	return null;
 }
 
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+function crossSiteWrite(req) {
+	if (SAFE_METHODS.has(req.method)) return false;
+	const site = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+	if (site === "cross-site") return true;
+	return !sameOrigin(req);
+}
+
+function hostHeaderAllowed(req) {
+	if (cfg.authEnabled) return true;
+	const raw = String(req.headers.host || "").trim().toLowerCase();
+	if (!raw) return true;
+	let host = raw;
+	if (host.startsWith("[")) host = host.slice(1, host.indexOf("]"));
+	else host = host.replace(/:\d+$/, "");
+	if (host === "localhost" || host === "::1") return true;
+	if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return true;
+	if (cfg.publicOrigin) {
+		try { if (new URL(cfg.publicOrigin).hostname.toLowerCase() === host) return true; } catch {}
+	}
+	return false;
+}
+
 async function handleApi(req, res, reqUrl) {
 	const secure = req.socket?.encrypted || req.headers["x-forwarded-proto"] === "https";
 	const route = req.method + " " + reqUrl.pathname;
+	if (reqUrl.pathname.startsWith("/api/") && crossSiteWrite(req)) {
+		json(res, 403, { error: "cross_origin" });
+		return true;
+	}
 
 	if (route === "GET /api/meta") {
 		json(res, 200, publicMeta(req, currentUser(req)));
@@ -1226,10 +1342,14 @@ async function handleApi(req, res, reqUrl) {
 		}
 		const user = requireUser(req, res);
 		if (!user) return true;
+		if (authRateLimited(req)) {
+			json(res, 429, { error: "rate_limited" });
+			return true;
+		}
 		let body;
 		try { body = await readBody(req, 16 * 1024); }
 		catch { json(res, 400, { error: "bad_request" }); return true; }
-		const result = store.updateAccount(user.id, body);
+		const result = store.updateAccount(user.id, body, readCookie(req, "chiaki_sid"));
 		if (result.error) {
 			const code = result.error === "invalid_credentials" ? 401
 				: (result.error === "taken" || result.error === "email_taken") ? 409
@@ -1292,6 +1412,10 @@ async function handleApi(req, res, reqUrl) {
 		}
 		const user = requireUser(req, res);
 		if (!user) return true;
+		if (authRateLimited(req)) {
+			json(res, 429, { error: "rate_limited" });
+			return true;
+		}
 		let body;
 		try { body = await readBody(req, 16 * 1024); }
 		catch { json(res, 400, { error: "bad_request" }); return true; }
@@ -1347,7 +1471,7 @@ async function handleApi(req, res, reqUrl) {
 			return true;
 		}
 		portCheckAt.set(user.id, now);
-		const electron = isElectronReq(req);
+		const electron = isLocalElectronReq(req);
 		const result = await runPortCheck(host, electron ? null : user, electron || userOwnsHost(user, host));
 		const tcp = (result.ports || []).find((p) => p.port === 9295 && p.proto === "tcp");
 		json(res, 200, {
@@ -1379,56 +1503,80 @@ async function handleApi(req, res, reqUrl) {
 
 function handleRequest(req, res) {
 	if (req.url === "/health") {
-		res.writeHead(200, { "Content-Type": "text/plain" });
+		res.writeHead(200, { "Content-Type": "text/plain", ...SECURITY_HEADERS });
 		res.end("ok");
 		return;
 	}
-	const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+	if (!hostHeaderAllowed(req)) {
+		res.writeHead(421, { "Content-Type": "text/plain", ...SECURITY_HEADERS });
+		res.end("misdirected request");
+		return;
+	}
+	let reqUrl;
+	try { reqUrl = new URL(req.url || "/", "http://127.0.0.1"); }
+	catch {
+		res.writeHead(400, SECURITY_HEADERS);
+		res.end("bad request");
+		return;
+	}
 	handleApi(req, res, reqUrl).then((done) => {
 		if (done) return;
 		if (reqUrl.pathname === "/psn-account-id") {
 			const user = currentUser(req);
 			if (cfg.authEnabled && !user) {
-				res.writeHead(401, { "Content-Type": "application/json" });
-				res.end(JSON.stringify({ error: "auth_required" }));
+				json(res, 401, { error: "auth_required" });
 				return;
 			}
 			const psnKey = user ? "u:" + user.id : "ip:" + (clientIpv4(req) || "anon");
 			const nowTs = Date.now();
 			pruneMap(psnLookupAt, 600000);
 			if (nowTs - (psnLookupAt.get(psnKey) || 0) < 3000) {
-				res.writeHead(429, { "Content-Type": "application/json" });
-				res.end(JSON.stringify({ error: "rate_limited" }));
+				json(res, 429, { error: "rate_limited" });
 				return;
 			}
 			psnLookupAt.set(psnKey, nowTs);
 			const username = (reqUrl.searchParams.get("username") || "").trim();
 			if (!username) {
-				res.writeHead(400, { "Content-Type": "application/json" });
-				res.end(JSON.stringify({ error: "username required" }));
+				json(res, 400, { error: "username required" });
+				return;
+			}
+			if (username.length > 64) {
+				json(res, 400, { error: "username too long" });
 				return;
 			}
 			lookupPsnAccountId(username).then(({ status, body }) => {
-				res.writeHead(body && body.encoded_id ? 200 : (status >= 400 ? status : 404), { "Content-Type": "application/json" });
-				res.end(JSON.stringify(body || { error: "not found" }));
-			}).catch((err) => {
-				res.writeHead(502, { "Content-Type": "application/json" });
-				res.end(JSON.stringify({ error: err.message || "lookup failed" }));
+				const code = body && body.encoded_id ? 200 : (status >= 400 && status < 600 ? status : 404);
+				json(res, code, body || { error: "not found" });
+			}).catch(() => {
+				json(res, 502, { error: "lookup failed" });
 			});
 			return;
 		}
-		let urlPath = decodeURIComponent(reqUrl.pathname);
+		let urlPath;
+		try { urlPath = decodeURIComponent(reqUrl.pathname); }
+		catch {
+			res.writeHead(400, SECURITY_HEADERS);
+			res.end("bad request");
+			return;
+		}
+		if (urlPath.includes("\0")) {
+			res.writeHead(400, SECURITY_HEADERS);
+			res.end("bad request");
+			return;
+		}
 		if (urlPath === "/") urlPath = "/index.html";
 		if (urlPath === "/favicon.ico") urlPath = "/icons/chiaking-logo.svg";
 		const file = resolvePublicFile(urlPath);
 		if (!file) {
-			res.writeHead(403);
+			res.writeHead(403, SECURITY_HEADERS);
 			res.end("forbidden");
 			return;
 		}
 		sendFile(req, res, file);
 	}).catch((err) => {
-		if (!res.headersSent) json(res, 500, { error: err.message || "server_error" });
+		console.error("http", err);
+		if (!res.headersSent) json(res, 500, { error: "server_error" });
+		else res.end();
 	});
 }
 
@@ -1489,70 +1637,78 @@ function sameOrigin(req) {
 
 function attachUpgrade(server) {
 	server.on("upgrade", (req, socket) => {
-		if (!sameOrigin(req)) {
-			socket.destroy();
-			return;
+		try {
+			handleUpgrade(req, socket);
+		} catch (err) {
+			console.error("upgrade", err);
+			try { socket.destroy(); } catch {}
 		}
-		const pathName = String(req.url || "").split("?")[0];
-		if (pathName.startsWith("/share-sig")) {
-			shareHub.attach(req, socket);
-			return;
-		}
-		if (isHomeAgentUpgrade(req)) {
-			const user = cfg.authEnabled
-				? store.userBySession(readCookie(req, "chiaki_sid"))
-				: store.ensureLocalUser();
-			if (!user) {
-				socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
-				socket.destroy();
-				return;
-			}
-			if (!completeWsUpgrade(req, socket)) return;
-			homeAgents.attach(req, socket, user);
-			return;
-		}
-		if (!pathName.startsWith("/posix-net")) {
-			socket.destroy();
-			return;
-		}
-		if (cfg.authEnabled && !store.userBySession(readCookie(req, "chiaki_sid"))) {
+	});
+}
+
+function handleUpgrade(req, socket) {
+	socket.on("error", () => {});
+	if (!sameOrigin(req) || !hostHeaderAllowed(req)) {
+		socket.destroy();
+		return;
+	}
+	const pathName = String(req.url || "").split("?")[0];
+	if (pathName.startsWith("/share-sig")) {
+		shareHub.attach(req, socket);
+		return;
+	}
+	if (isHomeAgentUpgrade(req)) {
+		const user = cfg.authEnabled
+			? store.userBySession(readCookie(req, "chiaki_sid"))
+			: store.ensureLocalUser();
+		if (!user) {
 			socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
 			socket.destroy();
 			return;
 		}
 		if (!completeWsUpgrade(req, socket)) return;
-		const user = currentUser(req);
-		if (user && !isElectronReq(req) && homeAgents.pipePosix(user, socket))
-			return;
-		let acc = Buffer.alloc(0);
-		const emit = (payload) => {
-			try { socket.write(encodeWsFrame(payload)); } catch {}
-		};
-		const bridge = new PosixBridge(emit);
-		socket.on("data", (chunk) => {
-			acc = Buffer.concat([acc, chunk]);
-			for (;;) {
-				const frame = decodeWsFrame(acc);
-				if (!frame) break;
-				acc = frame.rest;
-				if (frame.opcode === 0x8) {
-					bridge.closeAll();
-					socket.end();
-					return;
-				}
-				if (frame.opcode === 0x9) {
-					const pong = Buffer.from(frame.payload);
-					const hdr = Buffer.from([0x8a, pong.length]);
-					socket.write(Buffer.concat([hdr, pong]));
-					continue;
-				}
-				if (frame.opcode === 0x2 || frame.opcode === 0x1)
-					bridge.handle(frame.payload);
+		homeAgents.attach(req, socket, user);
+		return;
+	}
+	if (!pathName.startsWith("/posix-net")) {
+		socket.destroy();
+		return;
+	}
+	if (cfg.authEnabled && !store.userBySession(readCookie(req, "chiaki_sid"))) {
+		socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+		socket.destroy();
+		return;
+	}
+	if (!completeWsUpgrade(req, socket)) return;
+	const user = currentUser(req);
+	if (user && !isElectronReq(req) && homeAgents.pipePosix(user, socket))
+		return;
+	let acc = Buffer.alloc(0);
+	const emit = (payload) => {
+		try { socket.write(encodeWsFrame(payload)); } catch {}
+	};
+	const bridge = new PosixBridge(emit);
+	socket.on("data", (chunk) => {
+		acc = Buffer.concat([acc, chunk]);
+		for (;;) {
+			const frame = decodeWsFrame(acc);
+			if (!frame) break;
+			acc = frame.rest;
+			if (frame.opcode === 0x8) {
+				bridge.closeAll();
+				socket.end();
+				return;
 			}
-		});
-		socket.on("close", () => bridge.closeAll());
-		socket.on("error", () => bridge.closeAll());
+			if (frame.opcode === 0x9) {
+				socket.write(encodeWsPong(frame.payload));
+				continue;
+			}
+			if (frame.opcode === 0x2 || frame.opcode === 0x1)
+				bridge.handle(frame.payload);
+		}
 	});
+	socket.on("close", () => bridge.closeAll());
+	socket.on("error", () => bridge.closeAll());
 }
 
 const httpServer = http.createServer(handleRequest);
