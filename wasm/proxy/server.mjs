@@ -1079,6 +1079,13 @@ function clientIpv4(req) {
 	return isCheckableIpv4(ip) ? ip : "";
 }
 
+function clientOnServerLan(req) {
+	const ip = clientIpv4(req);
+	if (ip) return isPrivateIpv4(ip);
+	const peer = cleanIp(req.socket?.remoteAddress);
+	return peer === "::1" || /^127\./.test(peer);
+}
+
 function isElectronReq(req) {
 	return /\bElectron\b/i.test(String(req.headers["user-agent"] || ""));
 }
@@ -1472,7 +1479,8 @@ async function handleApi(req, res, reqUrl) {
 		}
 		portCheckAt.set(user.id, now);
 		const electron = isLocalElectronReq(req);
-		const result = await runPortCheck(host, electron ? null : user, electron || userOwnsHost(user, host));
+		const lanAllowed = cfg.relayAllowPrivate !== false && clientOnServerLan(req);
+		const result = await runPortCheck(host, electron ? null : user, electron || lanAllowed || userOwnsHost(user, host));
 		const tcp = (result.ports || []).find((p) => p.port === 9295 && p.proto === "tcp");
 		json(res, 200, {
 			...result,
