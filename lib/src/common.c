@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include <chiaki/common.h>
+
+#ifndef CHIAKI_ENABLE_WASM
+#include "aia.h"
+#endif
 #include <chiaki/fec.h>
 #include <chiaki/random.h>
 
@@ -101,6 +105,12 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_lib_init()
 		if(err != 0)
 			return CHIAKI_ERR_NETWORK;
 	}
+#endif
+
+#ifndef CHIAKI_ENABLE_WASM
+	ChiakiErrorCode aia_err = chiaki_aia_init();
+	if(aia_err != CHIAKI_ERR_SUCCESS)
+		return aia_err;
 #endif
 
 	return CHIAKI_ERR_SUCCESS;

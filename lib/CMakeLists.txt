@@ -91,7 +91,13 @@ set(SOURCE_FILES
 if(CHIAKI_ENABLE_WASM)
 	list(APPEND SOURCE_FILES src/remote/holepunch_stub.c)
 else()
-	list(APPEND SOURCE_FILES src/remote/holepunch.c)
+	list(APPEND SOURCE_FILES
+		src/aia.c
+		src/aia.h
+		src/remote/holepunch.c)
+	if(NOT CHIAKI_LIB_ENABLE_MBEDTLS)
+		list(APPEND SOURCE_FILES src/aia_openssl.c)
+	endif()
 endif()
 
 if(CHIAKI_ENABLE_FFMPEG_DECODER)
@@ -121,6 +127,9 @@ if(CHIAKI_LIB_ENABLE_OPUS)
 endif()
 
 add_library(chiaki-lib ${HEADER_FILES} ${SOURCE_FILES} ${CHIAKI_LIB_PROTO_SOURCE_FILES} ${CHIAKI_LIB_PROTO_HEADER_FILES})
+if(WIN32 AND NOT CHIAKI_USE_SYSTEM_CURL AND NOT CHIAKI_LIB_ENABLE_MBEDTLS)
+	target_compile_definitions(chiaki-lib PRIVATE CHIAKI_CURL_SCHANNEL_AIA=1)
+endif()
 configure_file(config.h.in include/chiaki/config.h)
 target_include_directories(chiaki-lib PUBLIC "${CMAKE_CURRENT_BINARY_DIR}/include")
 
@@ -133,6 +142,9 @@ set_target_properties(chiaki-lib PROPERTIES OUTPUT_NAME chiaki)
 
 if(WIN32)
 	target_link_libraries(chiaki-lib wsock32 ws2_32 bcrypt iphlpapi)
+	if(NOT CHIAKI_LIB_ENABLE_MBEDTLS)
+		target_link_libraries(chiaki-lib crypt32)
+	endif()
 endif()
 
 if(APPLE AND NOT IOS AND NOT TVOS)

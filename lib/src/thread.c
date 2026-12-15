@@ -310,7 +310,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_thread_timedjoin(ChiakiThread *thread, void
 	if(retval)
 		*retval = thread->ret;
 #elif defined(__ANDROID__) || defined(__EMSCRIPTEN__)
-	// Android Bionic and Emscripten lack pthread_clockjoin_np/pthread_timedjoin_np.
+	// Android Bionic lacks pthread_clockjoin_np/pthread_timedjoin_np.
 	// Use a helper thread + condvar to implement timed join portably.
 	struct chiaki_timedjoin_ctx *ctx = calloc(1, sizeof(*ctx));
 	if(!ctx)

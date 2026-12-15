@@ -36,10 +36,14 @@
 #include <ws2tcpip.h>
 #else
 #include <unistd.h>
+#ifdef CHIAKI_ENABLE_WASM
 #include <netinet/in.h>
 #endif
+#endif
+#ifdef CHIAKI_ENABLE_WASM
 #ifndef INET6_ADDRSTRLEN
 #define INET6_ADDRSTRLEN 46
+#endif
 #endif
 
 #ifdef __cplusplus
@@ -208,6 +212,9 @@ CHIAKI_EXPORT ChiakiHolepunchSession chiaki_holepunch_session_init(
  */
 CHIAKI_EXPORT void chiaki_holepunch_session_force_port_guessing(
     ChiakiHolepunchSession session, bool enabled);
+
+CHIAKI_EXPORT void chiaki_holepunch_session_set_ws_fqdn_override(
+    ChiakiHolepunchSession session, const char *fqdn);
 
     /**
  *

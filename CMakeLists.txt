@@ -41,7 +41,7 @@ option(CHIAKI_LIB_MINIUPNPC_EXTERNAL_PROJECT "Build miniupnpc from source via Fe
 
 set(CHIAKI_VERSION_MAJOR 1)
 set(CHIAKI_VERSION_MINOR 10)
-set(CHIAKI_VERSION_PATCH 0)
+set(CHIAKI_VERSION_PATCH 1)
 set(CHIAKI_VERSION ${CHIAKI_VERSION_MAJOR}.${CHIAKI_VERSION_MINOR}.${CHIAKI_VERSION_PATCH})
 
 set(CPACK_PACKAGE_NAME "chiaki-ng")
@@ -88,7 +88,14 @@ endif()
 
 if(APPLE)
 	if(CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64")
-		set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "Minimum OS X deployment version" FORCE)
+		# The app bundles Homebrew's libraries, which are built for the macOS they were installed on,
+		# so the app can't run on anything older than the build machine's macOS; say so in Info.plist
+		execute_process(COMMAND sw_vers -productVersion OUTPUT_VARIABLE CHIAKI_HOST_MACOS_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE)
+		string(REGEX MATCH "^[0-9]+" CHIAKI_HOST_MACOS_MAJOR "${CHIAKI_HOST_MACOS_VERSION}")
+		if(NOT CHIAKI_HOST_MACOS_MAJOR)
+			message(FATAL_ERROR "Could not read the macOS version from sw_vers: '${CHIAKI_HOST_MACOS_VERSION}'")
+		endif()
+		set(CMAKE_OSX_DEPLOYMENT_TARGET ${CHIAKI_HOST_MACOS_MAJOR}.0 CACHE STRING "Minimum OS X deployment version" FORCE)
 	else()
 		set(CMAKE_OSX_DEPLOYMENT_TARGET 12.0 CACHE STRING "Minimum OS X deployment version" FORCE)
 	endif()
@@ -170,7 +177,9 @@ if(CHIAKI_LIB_ENABLE_MBEDTLS)
 		set(ENABLE_TESTING CACHE INTERNAL OFF)
 		set(ENABLE_PROGRAMS CACHE INTERNAL OFF)
 		set(USE_SHARED_MBEDTLS_LIBRARY CACHE INTERNAL OFF)
-		set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+		if(CHIAKI_ENABLE_WASM)
+			set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+		endif()
 		FetchContent_Declare(
 			mbedtls
 			GIT_REPOSITORY https://github.com/Mbed-TLS/mbedtls.git
@@ -178,11 +187,13 @@ if(CHIAKI_LIB_ENABLE_MBEDTLS)
 			GIT_PROGRESS TRUE
 		)
 		FetchContent_MakeAvailable(mbedtls)
-		foreach(_mbed_tgt IN ITEMS mbedcrypto mbedx509 mbedtls)
-			if(TARGET ${_mbed_tgt})
-				target_compile_options(${_mbed_tgt} PRIVATE -w -Wno-error)
-			endif()
-		endforeach()
+		if(CHIAKI_ENABLE_WASM)
+			foreach(_mbed_tgt IN ITEMS mbedcrypto mbedx509 mbedtls)
+				if(TARGET ${_mbed_tgt})
+					target_compile_options(${_mbed_tgt} PRIVATE -w -Wno-error)
+				endif()
+			endforeach()
+		endif()
 	endif()
 endif()
 
