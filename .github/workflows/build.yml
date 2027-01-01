@@ -1,0 +1,63 @@
+
+name: Build Chiaki-NG-Web for Render
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build \
+            python3-venv curl unzip
+
+      - name: Install Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+
+      - name: Verify Python
+        run: |
+          python3 --version
+          python3 -c "import sys; assert sys.version_info < (3, 12)"
+
+      - name: Compile WebAssembly
+        run: |
+          chmod +x scripts/build-wasm.sh
+          ./scripts/build-wasm.sh
+
+      - name: Check build output
+        run: |
+          test -f build-wasm/wasm/chiaki.wasm
+          test -f build-wasm/wasm/chiaki.js
+          echo "Chiaki WASM build successful!"
+
+      - name: Publish Render deployment branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f build-wasm/wasm/
+          git commit -m "Build WebAssembly for Render" || echo "No changes"
+          git push origin HEAD:render-deploy --force
