@@ -1748,10 +1748,10 @@ function listenOnce(server, port, host) {
 }
 
 export async function startServers() {
-	if (started) return started;
+	const bindHost = process.env.CHIAKI_WASM_BIND || "0.0.0.0";
 	const bindHost = process.env.CHIAKI_WASM_BIND || "127.0.0.1";
 	const lanHttps = envFlag("CHIAKI_WASM_LAN_HTTPS", true);
-	let wantPort = Number(process.env.CHIAKI_WASM_PORT || PORT || 8080);
+	let wantPort = Number(process.env.PORT || process.env.CHIAKI_WASM_PORT || PORT || 8080);
 	if (!Number.isFinite(wantPort) || wantPort < 0) wantPort = 8080;
 
 	let addr;
